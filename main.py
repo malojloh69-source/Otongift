@@ -7,6 +7,7 @@ Actual Telegram/TON gift ownership is never fabricated by this application.
 """
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import hmac
@@ -169,17 +170,49 @@ def send_welcome(token: str, chat_id: int, mini_url: str):
                           {"inline_keyboard": [[button]]})
 
 
+def is_https_url(value: str) -> bool:
+    try:
+        url = urlsplit(value)
+        return (url.scheme == "https" and bool(url.hostname) and url.username is None
+                and not any(char.isspace() for char in value))
+    except ValueError:
+        return False
+
+
+def mini_app_url_from_env() -> str:
+    url = os.environ.get("MINI_APP_URL", "").strip()
+    if not url:
+        domain = os.environ.get("DOMAIN", "").strip()
+        if domain:
+            url = domain if "://" in domain else f"https://{domain}"
+    if url and (not is_https_url(url) or "?" in url or "#" in url):
+        raise ValueError("MINI_APP_URL or DOMAIN must identify an HTTPS base URL")
+    return url
+
+
 class Game:
     def __init__(self, database=None, demo=None, admin_ids=None, clock=time.time):
         self.database = str(database or os.environ.get("DATABASE_PATH", ROOT / "data/game.sqlite3"))
-        self.demo = os.environ.get("DEMO_MODE", "true").lower() == "true" if demo is None else demo
-        self.bot_token = os.environ.get("BOT_TOKEN", "")
-        self.payments_enabled = not self.demo and bool(self.bot_token) and os.environ.get('ENABLE_STAR_PAYMENTS','false').lower()=='true'
+        self.bot_token = (os.environ.get("BOT_TOKEN", "").strip()
+                          or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip())
+        if not self.bot_token and os.environ.get("BOT_ID"):
+            self.bot_token = os.environ.get("API_TOKEN", "").strip()
+        demo_default = "false" if self.bot_token or os.environ.get("BOT_ID") else "true"
+        self.demo = os.environ.get("DEMO_MODE", demo_default).strip().lower() == "true" if demo is None else demo
+        self.mini_app_url = mini_app_url_from_env()
+        self.bot_username = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
+        polling_default = "true" if self.bot_token and self.mini_app_url and not self.demo else "false"
+        self.run_bot_polling = os.environ.get("RUN_BOT_POLLING", polling_default).strip().lower() == "true"
+        self.payments_enabled = (not self.demo and bool(self.bot_token)
+                                 and os.environ.get("ENABLE_STAR_PAYMENTS", "false").strip().lower() == "true")
+        self.terms_url = os.environ.get("TERMS_URL", "").strip()
+        self.support_contact = os.environ.get("SUPPORT_CONTACT", "").strip()
         self.admin_ids = set(admin_ids if admin_ids is not None else
                              [int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip().isdigit()])
-        # A command is only an admin credential when the owner enables it privately.
-        # Never make the public /ClezzyKryt command a built-in password.
-        self.admin_access_code = os.environ.get("ADMIN_ACCESS_CODE", "").strip().lstrip("/").upper()
+        admin_code = os.environ.get("ADMIN_ACCESS_CODE")
+        if admin_code is None and not self.demo and self.bot_token and not self.admin_ids:
+            admin_code = hmac.new(self.bot_token.encode(), b"OtonGifts:admin-access:v1", hashlib.sha256).hexdigest()[:32]
+        self.admin_access_code = (admin_code or "").strip().lstrip("/").upper()
         self.clock = clock
         self.catalog = json.loads((PUBLIC / "catalog.json").read_text(encoding="utf-8"))
         self.gifts = {g["id"]: g for g in self.catalog["gifts"]}
@@ -475,7 +508,7 @@ class Game:
 
     def redeem_admin_code(self, db, uid, code):
         supplied = str(code or '').strip().lstrip('/').upper()
-        if not self.admin_access_code or len(self.admin_access_code) < 10 or not hmac.compare_digest(supplied, self.admin_access_code):
+        if len(self.admin_access_code) < 10 or not hmac.compare_digest(supplied.encode(), self.admin_access_code.encode()):
             return False
         fingerprint = self.admin_code_hash()
         existing = db.execute('SELECT code_hash FROM admin_access WHERE user_id=?', (uid,)).fetchone()
@@ -880,7 +913,7 @@ class Game:
 
         if path == "/api/promo/redeem":
             code = str(p.get("code", "")).strip().upper()
-            if self.admin_access_code and hmac.compare_digest(code.lstrip('/'), self.admin_access_code):
+            if self.admin_access_code and hmac.compare_digest(code.lstrip('/').encode(), self.admin_access_code.encode()):
                 if not self.redeem_admin_code(db, uid, code):
                     raise GameError("Код доступа администратора не настроен или неверен", 403)
                 return {"open_admin": True}
@@ -1181,14 +1214,27 @@ class Game:
             return {"users": users, "audit": audit}
         raise GameError("Страница не найдена", 404)
 
+    def discover_bot_username(self, stop_event):
+        while not stop_event.is_set():
+            try:
+                bot = telegram_api(self.bot_token, "getMe", {}, timeout=5)
+                username = bot.get("username", "")
+                if isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]+", username):
+                    self.bot_username = username
+                    return
+            except GameError:
+                pass
+            LOG.warning("Could not discover the Telegram bot username; retrying in 60 seconds")
+            stop_event.wait(60)
+
     def bot_loop(self, stop_event):
+        mini_url = self.mini_app_url
+        if not mini_url:
+            LOG.warning("Bot polling needs an HTTPS MINI_APP_URL or DOMAIN; polling disabled")
+            return
         with self.db() as db:
             row = db.execute("SELECT value FROM bot_state WHERE key='offset'").fetchone()
         offset = int(row[0]) if row else 0
-        mini_url = os.environ.get("MINI_APP_URL", "")
-        if not mini_url.startswith("https://"):
-            LOG.warning("Bot polling needs an HTTPS MINI_APP_URL; polling disabled")
-            return
         while not stop_event.is_set():
             try:
                 updates = telegram_api(self.bot_token, "getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message","pre_checkout_query"]})
@@ -1198,7 +1244,7 @@ class Game:
                     sender = message.get("from", {})
                     text = message.get("text", "").split("@")[0].split(" ")[0]
                     if message.get('chat',{}).get('type')=='private' and sender.get('id') and text in {'/terms','/paysupport'}:
-                        value=os.environ.get('TERMS_URL','') if text=='/terms' else os.environ.get('SUPPORT_CONTACT','')
+                        value = self.terms_url if text == "/terms" else self.support_contact
                         telegram_api(self.bot_token,'sendMessage',{'chat_id':sender['id'],
                             'text':('Условия: ' if text=='/terms' else 'Помощь по платежам: ')+(value or 'Свяжитесь с владельцем бота.')})
                     if message.get("chat", {}).get("type") == "private" and sender.get("id") and text in {"/start", "/ClezzyKryt", "/clezzykryt"}:
@@ -1271,10 +1317,11 @@ def handler_for(game: Game):
                 if path == "/api/health":
                     return self.json_response({"ok": True, "demo": game.demo, "virtual_economy": True})
                 if path == "/catalog.json":
-                    return self.json_response({**game.catalog, "bot_username": os.environ.get("BOT_USERNAME", "").lstrip("@")})
+                    return self.json_response({**game.catalog, "bot_username": game.bot_username})
                 if path=='/tonconnect-manifest.json':
-                    app_url=os.environ.get('MINI_APP_URL','').strip()
-                    if not app_url.startswith('https://'):raise GameError('Для кошелька нужен HTTPS MINI_APP_URL',503)
+                    app_url = game.mini_app_url
+                    if not app_url:
+                        raise GameError('Для кошелька нужен HTTPS MINI_APP_URL или DOMAIN', 503)
                     parsed=urlsplit(app_url);origin=f'{parsed.scheme}://{parsed.netloc}'
                     return self.json_response({'url':app_url,'name':'OtonGifts','iconUrl':origin+'/assets/icons/app-icon.png'},cors=True)
                 if path.startswith("/api/"):
@@ -1328,17 +1375,32 @@ def handler_for(game: Game):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Запуск Telegram Mini App OtonGifts")
+    parser.add_argument("--show-admin-code", action="store_true", help="показать код в приватном терминале")
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    game = Game()
+    try:
+        game = Game()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if args.show_admin_code:
+        if not game.admin_access_code:
+            raise SystemExit("Admin access code is not configured")
+        print(game.admin_access_code)
+        return
     if not game.demo and not game.bot_token:
-        raise SystemExit("DEMO_MODE=false requires BOT_TOKEN in .env")
-    if game.payments_enabled and (os.environ.get('RUN_BOT_POLLING','false').lower()!='true' or not os.environ.get('MINI_APP_URL','').startswith('https://')):
-        raise SystemExit('Star payments require RUN_BOT_POLLING=true and HTTPS MINI_APP_URL')
-    if game.payments_enabled and (not os.environ.get('TERMS_URL','').startswith('https://') or not os.environ.get('SUPPORT_CONTACT','')):
-        raise SystemExit('Star payments require TERMS_URL and SUPPORT_CONTACT')
+        raise SystemExit("Telegram mode requires BOT_TOKEN from Bothost or the environment")
+    if game.payments_enabled and (not game.run_bot_polling or not game.mini_app_url):
+        raise SystemExit("Star payments require polling and an HTTPS MINI_APP_URL or DOMAIN")
+    if game.payments_enabled and (not is_https_url(game.terms_url) or not game.support_contact):
+        raise SystemExit("Star payments require an HTTPS TERMS_URL and SUPPORT_CONTACT")
+    if not game.demo and not game.mini_app_url and not game.run_bot_polling:
+        LOG.warning("Configure a public Bothost domain or MINI_APP_URL to open the Mini App from Telegram")
     server = ThreadingHTTPServer((os.environ.get("HOST", "0.0.0.0"), integer(os.environ.get("PORT", "3000"), 1, 65535)), handler_for(game))
     stop = threading.Event()
-    if game.bot_token and os.environ.get("RUN_BOT_POLLING", "false").lower() == "true":
+    if game.bot_token and not game.bot_username:
+        threading.Thread(target=game.discover_bot_username, args=(stop,), daemon=True).start()
+    if game.bot_token and game.run_bot_polling:
         threading.Thread(target=game.bot_loop, args=(stop,), daemon=True).start()
     LOG.info("OtonGifts listening on %s:%s — %s, virtual economy", *server.server_address,
              "demo" if game.demo else "Telegram authenticated")

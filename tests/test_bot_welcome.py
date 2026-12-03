@@ -36,7 +36,7 @@ class BotWelcomeTests(unittest.TestCase):
                              "https://example.com/app/?view=admin")
 
     def test_start_sends_uploaded_banner_caption_and_blue_web_app_button(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"MINI_APP_URL": "https://example.com/app/"}):
             game = Game(database=Path(temp) / "game.sqlite3", demo=True)
             game.bot_token = "test-token"
             stop = threading.Event()
@@ -52,8 +52,7 @@ class BotWelcomeTests(unittest.TestCase):
                 requests.append(request)
                 return io.BytesIO(json.dumps({"ok": True, "result": {"message_id": 1}}).encode())
 
-            with patch.dict(os.environ, {"MINI_APP_URL": "https://example.com/app/"}), \
-                 patch("main.telegram_api", side_effect=fake_telegram_api), \
+            with patch("main.telegram_api", side_effect=fake_telegram_api), \
                  patch("main.urlopen", side_effect=fake_urlopen):
                 game.bot_loop(stop)
 
